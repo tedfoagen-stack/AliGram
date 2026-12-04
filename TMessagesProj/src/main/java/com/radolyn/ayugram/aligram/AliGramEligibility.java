@@ -47,7 +47,6 @@ public final class AliGramEligibility {
     public static final long VIDEO_CAP_WIFI = 15L * 1024L * 1024L;        // 15,728,640
     public static final long DOCUMENT_CAP_MOBILE = 1L * 1024L * 1024L;    // 1,048,576
     public static final long DOCUMENT_CAP_WIFI = 3L * 1024L * 1024L;      // 3,145,728
-    public static final long VOICE_FLOOR = 512L * 1024L;                  // 512 KiB
     public static final int MAX_COPY_ATTEMPTS = 3;
     /** Watchdog delay before the second wake-up (R-19 probe) fires. */
     public static final long WATCHDOG_DELAY_MS = 90_000L;
@@ -191,7 +190,7 @@ public final class AliGramEligibility {
         return MediaClass.UNSUPPORTED;
     }
 
-    /** v1 preserved set: photos, video/round/GIF within caps, small documents, voice (deletes only). */
+    /** v1 preserved set: photos and voice uncapped; video/round/GIF within caps; small documents. */
     public static boolean isPreservableClass(MediaClass mediaClass) {
         switch (mediaClass) {
             case PHOTO:
@@ -207,19 +206,22 @@ public final class AliGramEligibility {
         }
     }
 
-    /** Size cap in bytes for a class under a network preset. -1 = no size check (photo). */
+    /** Size cap in bytes for a class under a network preset. -1 = no size check (photo, voice). */
     public static long sizeCapBytes(MediaClass mediaClass, NetworkPreset preset) {
         switch (mediaClass) {
             case PHOTO:
+            case VOICE:
+                // 1264: voice is uncapped like photos. A voice message is
+                // user-recorded media, not a document: long voices are
+                // legitimate, and the old coupling to the document cap
+                // (1 MiB mobile / 3 MiB Wi-Fi) SIZE_CAP-rejected them.
+                // Total storage stays bounded by the per-chat file count
+                // (default 25) + storage budget (default 500 MB).
                 return -1;
             case VIDEO:
             case ROUND_VIDEO:
             case GIF:
                 return preset == NetworkPreset.WIFI ? VIDEO_CAP_WIFI : VIDEO_CAP_MOBILE;
-            case VOICE: {
-                long docCap = preset == NetworkPreset.WIFI ? DOCUMENT_CAP_WIFI : DOCUMENT_CAP_MOBILE;
-                return Math.max(VOICE_FLOOR, docCap);
-            }
             case DOCUMENT:
             case MUSIC:
                 return preset == NetworkPreset.WIFI ? DOCUMENT_CAP_WIFI : DOCUMENT_CAP_MOBILE;
@@ -228,11 +230,11 @@ public final class AliGramEligibility {
         }
     }
 
-    /** {@code size} within cap; {@code size < 0} (unknown) fails closed except photos. */
+    /** {@code size} within cap; {@code size < 0} (unknown) fails closed except photos and voices. */
     public static boolean isWithinSizeCap(MediaClass mediaClass, long size, NetworkPreset preset) {
         long cap = sizeCapBytes(mediaClass, preset);
         if (cap < 0) {
-            return true; // photo: no size check
+            return true; // photo/voice: no size check
         }
         if (cap == 0) {
             return false;
@@ -344,19 +346,18 @@ public final class AliGramEligibility {
         return (long) mb * 1024L * 1024L;
     }
 
-    /** Size cap in bytes for a class under a network preset and user limits. -1 = no size check (photo). */
+    /** Size cap in bytes for a class under a network preset and user limits. -1 = no size check (photo, voice). */
     public static long sizeCapBytes(MediaClass mediaClass, NetworkPreset preset, Limits limits) {
         switch (mediaClass) {
             case PHOTO:
+            case VOICE:
+                // 1264: voice uncapped like photos (see the 2-arg overload);
+                // the document cap — legacy or user-set — never applies to voice.
                 return -1;
             case VIDEO:
             case ROUND_VIDEO:
             case GIF:
                 return videoCapBytes(preset, limits);
-            case VOICE: {
-                long docCap = docCapBytes(preset, limits);
-                return Math.max(VOICE_FLOOR, docCap);
-            }
             case DOCUMENT:
             case MUSIC:
                 return docCapBytes(preset, limits);
@@ -365,11 +366,11 @@ public final class AliGramEligibility {
         }
     }
 
-    /** {@code size} within cap under user limits; {@code size < 0} (unknown) fails closed except photos. */
+    /** {@code size} within cap under user limits; {@code size < 0} (unknown) fails closed except photos and voices. */
     public static boolean isWithinSizeCap(MediaClass mediaClass, long size, NetworkPreset preset, Limits limits) {
         long cap = sizeCapBytes(mediaClass, preset, limits);
         if (cap < 0) {
-            return true; // photo: no size check
+            return true; // photo/voice: no size check
         }
         if (cap == 0) {
             return false;
@@ -573,6 +574,43 @@ public final class AliGramEligibility {
         return accountId == 0 ? base : "a" + accountId + "_" + base;
     }
 
+    /**
+     * Fast-path source rule (Rank-1 fix, 1264): which file the ingest /
+     * re-drive / freeze fast path must copy. The ref's own stored
+     * identity is the single source of truth — never
+     * {@code FileLoader.getPathToMessage}, which independently picks the
+     * 2560-target photo size (FileLoader:1311) while
+     * {@code identifyMedia} picks the 1280-target size, so a complete
+     * valid photo was rejected as SIZE_MISMATCH by the copy's exact-size
+     * check. There is deliberately NO getPathToMessage variant to return:
+     * the independent pick cannot be expressed.
+     */
+    public enum FastPathSourceKind {
+        /** Use the ident's own PhotoSize (the identifyMedia pick). */
+        IDENT_PHOTO_SIZE,
+        /** Use the ident's own Document. */
+        IDENT_DOCUMENT,
+        /** The ident has a photo but no usable size pick (single-size
+         * photo): use the largest available size, never nothing. */
+        LARGEST_PHOTO_SIZE,
+        /** No media binding at all — no fast path, download instead. */
+        NONE
+    }
+
+    public static FastPathSourceKind fastPathSourceKind(boolean hasIdentPhotoSize, boolean hasPhoto,
+                                                        boolean hasDocument) {
+        if (hasIdentPhotoSize) {
+            return FastPathSourceKind.IDENT_PHOTO_SIZE;
+        }
+        if (hasDocument) {
+            return FastPathSourceKind.IDENT_DOCUMENT;
+        }
+        if (hasPhoto) {
+            return FastPathSourceKind.LARGEST_PHOTO_SIZE;
+        }
+        return FastPathSourceKind.NONE;
+    }
+
     /** SHA-256 hex of bytes (single-pass helper used by tests and the copy path). */
     public static String sha256Hex(byte[] data) {
         try {
@@ -758,14 +796,52 @@ public final class AliGramEligibility {
     }
 
     /**
-     * Startup/sweep re-drive rule for terminal download failures: a
-     * FAILED ref whose last error was a download failure and whose
-     * download budget is not exhausted is re-driven (reset to ENQUEUED),
-     * so a transient failure survives restarts. FAILED for any other
-     * reason (SOURCE_GONE, NO_SPACE, …) is never revived here.
+     * Startup/sweep re-drive rule for terminal failures: a FAILED ref
+     * whose last error was a download failure — or a copy-identity
+     * SIZE_MISMATCH (1264: the Rank-1 photo trap, where the fast path
+     * copied a different size variant than the ref named and the copy
+     * died after 3 attempts) — and whose download budget is not
+     * exhausted is re-driven (reset to ENQUEUED), so a transient failure
+     * survives restarts. FAILED for any other reason (SOURCE_GONE,
+     * NO_SPACE, NO_PIN_SOURCE, …) is never revived here.
      */
     public static boolean shouldRedriveFailedDownload(String lastError, int attempts) {
-        return REASON_DOWNLOAD_FAILED.equals(lastError) && !downloadAttemptsExhausted(attempts);
+        return (REASON_DOWNLOAD_FAILED.equals(lastError) || REASON_SIZE_MISMATCH.equals(lastError))
+                && !downloadAttemptsExhausted(attempts);
+    }
+
+    /**
+     * Recovery for a SIZE_MISMATCH copy failure (Rank-1 fix, 1264).
+     *
+     * <p>A mismatch never burns the 3-attempt copy budget and never dies
+     * FAILED on its own. When the source is a complete published cache
+     * file, the ref identity is re-derived from the file actually found
+     * and the copy retried once in the same pass: FileLoadOperation
+     * downloads to {@code .temp} and publishes to the final name by
+     * atomic rename only on completion, so a final-name file's size IS
+     * its true size. Only a source that is still being written (a
+     * {@code .temp} file) cannot be re-derived: it is counted against
+     * the 24-attempt download budget and left ENQUEUED for a later
+     * re-drive, and only when that budget is spent does it go terminal
+     * FAILED. Re-derivation wins over the budget regardless of attempts:
+     * the file is complete, so retrying the copy now costs nothing.
+     */
+    public enum SizeMismatchRecovery {
+        /** Re-derive the ref identity from the source file found and retry the copy once in this pass. */
+        RE_DERIVE_AND_RETRY,
+        /** Source not re-derivable; count the failure and leave ENQUEUED for a later re-drive. */
+        RETRY_LATER,
+        /** The 24-attempt budget is spent; terminal FAILED. */
+        GIVE_UP
+    }
+
+    public static SizeMismatchRecovery decideSizeMismatchRecovery(boolean sourceIsReDerivable, int attempts) {
+        if (sourceIsReDerivable) {
+            return SizeMismatchRecovery.RE_DERIVE_AND_RETRY;
+        }
+        return attempts + 1 >= MAX_DOWNLOAD_ATTEMPTS
+                ? SizeMismatchRecovery.GIVE_UP
+                : SizeMismatchRecovery.RETRY_LATER;
     }
 
     /** Next revisionSeq: monotonic per message, EDIT rows only (LIVE rows: 0). */
