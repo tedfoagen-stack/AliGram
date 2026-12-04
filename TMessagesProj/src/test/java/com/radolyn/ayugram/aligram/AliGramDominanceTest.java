@@ -393,6 +393,18 @@ public class AliGramDominanceTest {
         // Budget spent → stays FAILED.
         assertFalse(AliGramEligibility.shouldRedriveFailedDownload(
                 AliGramEligibility.REASON_DOWNLOAD_FAILED, 24));
+        // 1264: FAILED + SIZE_MISMATCH (the Rank-1 photo trap: the fast
+        // path copied a different size variant than the ref named) is
+        // re-driven exactly like a download failure — the re-drive
+        // re-derives the identity from the live message.
+        assertTrue(AliGramEligibility.shouldRedriveFailedDownload(
+                AliGramEligibility.REASON_SIZE_MISMATCH, 0));
+        assertTrue(AliGramEligibility.shouldRedriveFailedDownload(
+                AliGramEligibility.REASON_SIZE_MISMATCH, 3));
+        assertTrue(AliGramEligibility.shouldRedriveFailedDownload(
+                AliGramEligibility.REASON_SIZE_MISMATCH, 23));
+        assertFalse(AliGramEligibility.shouldRedriveFailedDownload(
+                AliGramEligibility.REASON_SIZE_MISMATCH, 24));
         // Other terminal reasons are never revived.
         assertFalse(AliGramEligibility.shouldRedriveFailedDownload(
                 AliGramEligibility.REASON_SOURCE_GONE, 1));
