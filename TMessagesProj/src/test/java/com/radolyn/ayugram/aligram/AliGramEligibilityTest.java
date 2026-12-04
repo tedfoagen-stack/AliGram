@@ -296,9 +296,15 @@ public class AliGramEligibilityTest {
         assertEquals(1L * 1024 * 1024, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.DOCUMENT, AliGramEligibility.NetworkPreset.MOBILE));
         assertEquals(3L * 1024 * 1024, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.DOCUMENT, AliGramEligibility.NetworkPreset.WIFI));
         assertFalse(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.DOCUMENT, 1L * 1024 * 1024 + 1, AliGramEligibility.NetworkPreset.MOBILE));
-        // Voice: max(512 KiB, document cap) — 1 MiB mobile, 3 MiB Wi-Fi.
-        assertEquals(1L * 1024 * 1024, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VOICE, AliGramEligibility.NetworkPreset.MOBILE));
-        assertEquals(3L * 1024 * 1024, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VOICE, AliGramEligibility.NetworkPreset.WIFI));
+        // Voice: uncapped like photos (1264) — a long voice is legitimate
+        // user-recorded media, not a document. 5 MiB and 20 MiB voices pass
+        // under both presets; the document cap still applies to documents.
+        assertEquals(-1L, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VOICE, AliGramEligibility.NetworkPreset.MOBILE));
+        assertEquals(-1L, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VOICE, AliGramEligibility.NetworkPreset.WIFI));
+        assertTrue(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.VOICE, 5L * 1024 * 1024, AliGramEligibility.NetworkPreset.MOBILE));
+        assertTrue(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.VOICE, 20L * 1024 * 1024, AliGramEligibility.NetworkPreset.MOBILE));
+        assertTrue(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.VOICE, 20L * 1024 * 1024, AliGramEligibility.NetworkPreset.WIFI));
+        assertFalse(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.DOCUMENT, 5L * 1024 * 1024, AliGramEligibility.NetworkPreset.MOBILE));
         // Unknown size fails closed (except photos, already covered).
         assertFalse(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.VIDEO, -1, AliGramEligibility.NetworkPreset.WIFI));
         // Excluded classes have cap 0 and never pass.
@@ -546,8 +552,10 @@ public class AliGramEligibilityTest {
         assertEquals(15L * 1024 * 1024, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VIDEO, AliGramEligibility.NetworkPreset.WIFI, d));
         assertEquals(1L * 1024 * 1024, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.DOCUMENT, AliGramEligibility.NetworkPreset.MOBILE, d));
         assertEquals(3L * 1024 * 1024, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.DOCUMENT, AliGramEligibility.NetworkPreset.WIFI, d));
-        // Voice floor still applies under defaults.
-        assertEquals(1L * 1024 * 1024, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VOICE, AliGramEligibility.NetworkPreset.MOBILE, d));
+        // Voice uncapped under defaults too (1264).
+        assertEquals(-1L, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VOICE, AliGramEligibility.NetworkPreset.MOBILE, d));
+        assertEquals(-1L, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VOICE, AliGramEligibility.NetworkPreset.WIFI, d));
+        assertTrue(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.VOICE, 20L * 1024 * 1024, AliGramEligibility.NetworkPreset.MOBILE, d));
         // Photos stay uncapped under limits.
         assertEquals(-1L, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.PHOTO, AliGramEligibility.NetworkPreset.WIFI, d));
         assertTrue(AliGramEligibility.withinBudget(24, 0, 1, d));
@@ -595,8 +603,9 @@ public class AliGramEligibilityTest {
         AliGramEligibility.Limits l = new AliGramEligibility.Limits(0, 0, 50, 25, 500);
         assertEquals(50L * 1024 * 1024, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.DOCUMENT, AliGramEligibility.NetworkPreset.MOBILE, l));
         assertEquals(50L * 1024 * 1024, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.DOCUMENT, AliGramEligibility.NetworkPreset.WIFI, l));
-        // Voice floor: max(512 KiB, doc cap) → 50 MiB here.
-        assertEquals(50L * 1024 * 1024, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VOICE, AliGramEligibility.NetworkPreset.WIFI, l));
+        // Voice uncapped even when the document cap is raised to 50 MiB (1264):
+        // the document cap never applies to voice.
+        assertEquals(-1L, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VOICE, AliGramEligibility.NetworkPreset.WIFI, l));
         // A 10 MiB document passes at doc cap 50, fails at the legacy 3 MiB Wi-Fi cap.
         assertTrue(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.DOCUMENT, 10L * 1024 * 1024, AliGramEligibility.NetworkPreset.WIFI, l));
         assertFalse(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.DOCUMENT, 10L * 1024 * 1024, AliGramEligibility.NetworkPreset.WIFI, AliGramEligibility.Limits.defaults()));
@@ -622,5 +631,97 @@ public class AliGramEligibilityTest {
         AliGramEligibility.Limits broken = new AliGramEligibility.Limits(0, 0, 0, 0, 0);
         assertFalse(AliGramEligibility.withinBudget(25, 0, 1, broken));
         assertFalse(AliGramEligibility.withinBudget(0, 500L * 1024 * 1024, 1, broken));
+    }
+
+    // ------------------------------------------------------------------
+    // Rank-1 photo fix (1264): one photo identity everywhere.
+    // ------------------------------------------------------------------
+
+    @Test
+    public void fastPathSourceKindUsesIdentSize() {
+        // The Rank-1 case: the ident has its own PhotoSize (the 1280
+        // pick) — the fast path MUST use it, never the message-level
+        // 2560 pick. There is no getPathToMessage variant to return by
+        // design: the independent pick cannot be expressed.
+        assertEquals(AliGramEligibility.FastPathSourceKind.IDENT_PHOTO_SIZE,
+                AliGramEligibility.fastPathSourceKind(true, true, false));
+        // Precedence: the ident size wins even if a document is present too.
+        assertEquals(AliGramEligibility.FastPathSourceKind.IDENT_PHOTO_SIZE,
+                AliGramEligibility.fastPathSourceKind(true, true, true));
+        // Document identity (voice, video, file): the ident's document.
+        assertEquals(AliGramEligibility.FastPathSourceKind.IDENT_DOCUMENT,
+                AliGramEligibility.fastPathSourceKind(false, false, true));
+        // Photo with no usable size pick (single-size photo): the largest
+        // available size, never nothing.
+        assertEquals(AliGramEligibility.FastPathSourceKind.LARGEST_PHOTO_SIZE,
+                AliGramEligibility.fastPathSourceKind(false, true, false));
+        // No media binding at all: no fast path, download instead.
+        assertEquals(AliGramEligibility.FastPathSourceKind.NONE,
+                AliGramEligibility.fastPathSourceKind(false, false, false));
+    }
+
+    @Test
+    public void sizeMismatchRecoveryReDerivesCompleteFile() {
+        // A complete published cache file is always re-derived and
+        // retried in the same pass — regardless of attempts: the file is
+        // complete, so retrying the copy now costs nothing, and a
+        // mismatch must never burn the 3-attempt copy budget.
+        assertEquals(AliGramEligibility.SizeMismatchRecovery.RE_DERIVE_AND_RETRY,
+                AliGramEligibility.decideSizeMismatchRecovery(true, 0));
+        assertEquals(AliGramEligibility.SizeMismatchRecovery.RE_DERIVE_AND_RETRY,
+                AliGramEligibility.decideSizeMismatchRecovery(true, 3));
+        assertEquals(AliGramEligibility.SizeMismatchRecovery.RE_DERIVE_AND_RETRY,
+                AliGramEligibility.decideSizeMismatchRecovery(true, 23));
+        assertEquals(AliGramEligibility.SizeMismatchRecovery.RE_DERIVE_AND_RETRY,
+                AliGramEligibility.decideSizeMismatchRecovery(true, 24));
+    }
+
+    @Test
+    public void sizeMismatchRecoveryBoundsUnrederivableSource() {
+        // A source still being written (.temp) cannot be re-derived: it
+        // counts against the 24-attempt download budget and stays
+        // ENQUEUED for a later re-drive — never the 3-attempt copy death.
+        assertEquals(AliGramEligibility.SizeMismatchRecovery.RETRY_LATER,
+                AliGramEligibility.decideSizeMismatchRecovery(false, 0));
+        assertEquals(AliGramEligibility.SizeMismatchRecovery.RETRY_LATER,
+                AliGramEligibility.decideSizeMismatchRecovery(false, 3));
+        assertEquals(AliGramEligibility.SizeMismatchRecovery.RETRY_LATER,
+                AliGramEligibility.decideSizeMismatchRecovery(false, 22));
+        // Only a spent 24-budget goes terminal FAILED.
+        assertEquals(AliGramEligibility.SizeMismatchRecovery.GIVE_UP,
+                AliGramEligibility.decideSizeMismatchRecovery(false, 23));
+        assertEquals(AliGramEligibility.SizeMismatchRecovery.GIVE_UP,
+                AliGramEligibility.decideSizeMismatchRecovery(false, 24));
+    }
+
+    // ------------------------------------------------------------------
+    // Voice uncapped (1264).
+    // ------------------------------------------------------------------
+
+    @Test
+    public void longVoiceIsPreservableOnBothPresets() {
+        // A voice message is user-recorded media, not a document: a 5 MiB
+        // and a 20 MiB voice must pass under BOTH presets, legacy caps and
+        // user limits alike. Total storage stays bounded by the per-chat
+        // file count (25) + storage budget (500 MB) — not by a voice cap.
+        AliGramEligibility.Limits d = AliGramEligibility.Limits.defaults();
+        AliGramEligibility.Limits raisedDoc = new AliGramEligibility.Limits(0, 0, 50, 25, 500);
+        for (AliGramEligibility.NetworkPreset preset : AliGramEligibility.NetworkPreset.values()) {
+            if (preset == AliGramEligibility.NetworkPreset.ROAMING) {
+                continue; // roaming pauses ingest; the cap question is moot there
+            }
+            assertEquals(-1L, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VOICE, preset));
+            assertTrue(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.VOICE,
+                    5L * 1024 * 1024, preset));
+            assertTrue(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.VOICE,
+                    20L * 1024 * 1024, preset));
+            assertEquals(-1L, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VOICE, preset, d));
+            assertTrue(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.VOICE,
+                    20L * 1024 * 1024, preset, d));
+            assertEquals(-1L, AliGramEligibility.sizeCapBytes(AliGramEligibility.MediaClass.VOICE, preset, raisedDoc));
+        }
+        // The document cap itself is untouched: a 5 MiB document still fails on mobile.
+        assertFalse(AliGramEligibility.isWithinSizeCap(AliGramEligibility.MediaClass.DOCUMENT,
+                5L * 1024 * 1024, AliGramEligibility.NetworkPreset.MOBILE));
     }
 }
