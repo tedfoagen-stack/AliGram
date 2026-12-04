@@ -16,7 +16,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * dialog it re-drives the most recent
  * {@link AliGramEligibility#SWEEP_MAX_MESSAGES_PER_DIALOG} messages inside
  * the {@link AliGramEligibility#SWEEP_RECENT_WINDOW_SECONDS} window that
- * have no LIVE ref. This class adds only the timer around it: every
+ * the completeness decision
+ * ({@link #needsVerification(String, String, int, boolean, long, boolean)})
+ * flags for (re-)verification — missing, failed, stuck, or blob-missing.
+ * This class adds only the timer around it: every
  * {@link #PERIODIC_VERIFY_INTERVAL_MS} it runs the sweep again. All
  * dominance rules live in the sweep/ingest path and are unchanged —
  * roaming pauses (never fails), Ali's caps still block, retry-until-
@@ -49,13 +52,12 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>Run level: a single self-rescheduling runnable per account —
  *       {@link #start} is idempotent, so runs can never overlap or
  *       double-queue.</li>
- *   <li>Media level: the sweep skips any message that already has a LIVE
- *       ref ({@code AliGramPreservation.sweepMissedIngest}), and a LIVE
- *       ref exists from ingest (state ENQUEUED) until a terminal
- *       transition — so it covers both preserved-complete AND
- *       in-flight/download media. The rule is pinned as the pure
- *       {@link #needsVerification(boolean)} predicate, which the sweep
- *       calls for its skip decision.</li>
+ *   <li>Media level: the sweep consults the completeness decision
+ *       {@link #needsVerification(String, String, int, boolean, long, boolean)}
+ *       per message: in-flight and preserved-complete media are skipped,
+ *       while FAILED, terminal-but-rescuable, stuck, and blob-missing
+ *       rows are re-driven. Ref existence alone never skips a message —
+ *       a FAILED row used to hide its message from every recovery net.</li>
  * </ul>
  *
  * <h2>Testability</h2>
@@ -72,6 +74,16 @@ public final class AliGramPeriodicVerify {
 
     /** How often the completeness sweep re-runs: 60 minutes. */
     public static final long PERIODIC_VERIFY_INTERVAL_MS = 3_600_000L;
+
+    /**
+     * Age after which a job that nothing in-session will ever move is
+     * stuck: the longest legitimate ENQUEUED wait is the 1-hour
+     * download-retry backoff cap (DOWNLOAD_RETRY_MAX_DELAY_MS) — a
+     * scheduled retry always fires within it — so two intervals clear
+     * it with margin. Applies to ENQUEUED jobs and to DOWNLOADING jobs
+     * with no live load (see {@link #needsVerification}).
+     */
+    public static final long STUCK_REF_AGE_MS = 2 * PERIODIC_VERIFY_INTERVAL_MS;
 
     /** Delay before the first periodic run after start (== the interval). */
     public static final long PERIODIC_VERIFY_INITIAL_DELAY_MS = PERIODIC_VERIFY_INTERVAL_MS;
@@ -126,15 +138,78 @@ public final class AliGramPeriodicVerify {
     }
 
     /**
-     * The media-level dedup rule the completeness scan applies per message:
-     * a message needs (re-)verification only when it has NO live ref. A
-     * live ref exists from ingest (ENQUEUED) through download/copy until a
-     * terminal state, so {@code hasLiveRef == true} covers both
-     * already-preserved-complete media and media already in flight — neither
-     * is ever re-queued.
+     * The completeness decision the sweep AND the ingest skip consult per
+     * message (1264: completeness-based, not ref-existence-based).
+     *
+     * <p>Inputs are plain values so JVM tests can pin the decision the
+     * production path consults: {@code refState} is the LIVE ref's state
+     * ({@code null} = no ref), {@code lastError}/{@code attempts} its
+     * failure record, {@code blobExists} whether the bound blob file is
+     * actually on disk, {@code refAgeMs} how long the row has sat in its
+     * state, {@code hasLiveLoad} whether a FileLoader operation is in
+     * flight for its file.
+     *
+     * <ul>
+     *   <li>No ref → verify (ingest it).</li>
+     *   <li>ENQUEUED / DOWNLOADING / PINNED / COPYING → in flight, skip
+     *       — except a stuck job: ENQUEUED older than
+     *       {@link #STUCK_REF_AGE_MS}, or DOWNLOADING with no live load
+     *       and older than {@link #STUCK_REF_AGE_MS} (nothing in-session
+     *       will ever move it: the watchdog returns early with no load to
+     *       probe, and the retry only handles ENQUEUED). A DOWNLOADING job
+     *       WITH a live load is never stuck by age — a slow legitimate
+     *       download (large video, slow connection) must not be cancelled
+     *       by the sweep; the watchdog owns it in-session and startup
+     *       step 4 owns it across restarts.</li>
+     *   <li>COPIED → skip only when the blob file exists; a missing blob
+     *       must be re-driven.</li>
+     *   <li>FAILED → verify only when the revival predicate allows it
+     *       ({@link AliGramEligibility#shouldRedriveFailedDownload}:
+     *       DOWNLOAD_FAILED or SIZE_MISMATCH with budget left). A FAILED
+     *       row with a spent budget, or a NO_SPACE / SOURCE_GONE death,
+     *       stays dead.</li>
+     *   <li>UNAVAILABLE → verify. For a LIVE row this state means only
+     *       one thing: the startup split-brain reconcile found its blob
+     *       row/file gone (D-11 and FAKEID_DANGLING only ever mark EDIT /
+     *       DELETED rows) — the media must be re-fetched.</li>
+     *   <li>GATE_OFF → verify: the caller re-checks the gates first, so
+     *       reaching here means they are back on.</li>
+     *   <li>CANCELLED / SWEPT → verify. Neither state is assigned anywhere
+     *       in the codebase today; a row in either holds no blob by
+     *       construction, so it must not block re-ingest. (If a future
+     *       storage purge ever marks refs SWEPT, it must delete the row
+     *       instead — or update this rule — or the sweep will re-preserve
+     *       swept messages within its window.)</li>
+     *   <li>Unknown / null state → verify (fail open toward preservation:
+     *       a row that cannot be proven preserved or in flight is not a
+     *       reason to skip the message).</li>
+     * </ul>
      */
-    public static boolean needsVerification(boolean hasLiveRef) {
-        return !hasLiveRef;
+    public static boolean needsVerification(String refState, String lastError, int attempts,
+                                            boolean blobExists, long refAgeMs, boolean hasLiveLoad) {
+        if (refState == null) {
+            return true;
+        }
+        switch (refState) {
+            case AliGramEligibility.STATE_ENQUEUED:
+                return refAgeMs >= STUCK_REF_AGE_MS;
+            case AliGramEligibility.STATE_DOWNLOADING:
+                return !hasLiveLoad && refAgeMs >= STUCK_REF_AGE_MS;
+            case AliGramEligibility.STATE_PINNED:
+            case AliGramEligibility.STATE_COPYING:
+                return false;
+            case AliGramEligibility.STATE_COPIED:
+                return !blobExists;
+            case AliGramEligibility.STATE_FAILED:
+                return AliGramEligibility.shouldRedriveFailedDownload(lastError, attempts);
+            case AliGramEligibility.STATE_UNAVAILABLE:
+            case AliGramEligibility.STATE_GATE_OFF:
+            case AliGramEligibility.STATE_CANCELLED:
+            case AliGramEligibility.STATE_SWEPT:
+                return true;
+            default:
+                return true;
+        }
     }
 
     /**
