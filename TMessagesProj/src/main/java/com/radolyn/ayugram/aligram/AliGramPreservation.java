@@ -640,6 +640,48 @@ public final class AliGramPreservation {
         return ext.length() > 10 ? "" : ext;
     }
 
+    /**
+     * Fast-path source, resolved from the ref's OWN stored identity
+     * (Rank-1 fix, 1264): {@code identifyMedia}'s PhotoSize pick is the
+     * single source of truth. Never {@code FileLoader.getPathToMessage}:
+     * for a photo it independently picks the 2560-target size
+     * (FileLoader:1311) while identifyMedia picks the 1280-target size,
+     * so a complete valid photo was rejected as SIZE_MISMATCH by
+     * copyVerified's exact-size check — and the FAILED row then hid the
+     * message from every recovery net. The selection itself is the pure
+     * {@link AliGramEligibility#fastPathSourceKind} decision; the
+     * returned file may not exist yet — every caller checks
+     * {@code isFile() && length() > 0} before copying, exactly as the
+     * old getPathToMessage call sites did.
+     */
+    private static File resolveFastPathSource(int account, MediaIdentity ident) {
+        try {
+            FileLoader loader = FileLoader.getInstance(account);
+            switch (AliGramEligibility.fastPathSourceKind(
+                    ident != null && ident.photoSize != null,
+                    ident != null && ident.photo != null,
+                    ident != null && ident.document != null)) {
+                case IDENT_PHOTO_SIZE:
+                    return loader.getPathToAttach(ident.photoSize);
+                case IDENT_DOCUMENT:
+                    return loader.getPathToAttach(ident.document);
+                case LARGEST_PHOTO_SIZE: {
+                    // Single-size photo: identifyMedia found no size at or
+                    // under the 1280 target, so there is no ident pick —
+                    // take the largest available size rather than nothing.
+                    TLRPC.PhotoSize largest = FileLoader.getClosestPhotoSizeWithSize(
+                            ident.photo.sizes, AndroidUtilities.getPhotoSize(true));
+                    return largest == null ? null : loader.getPathToAttach(largest);
+                }
+                case NONE:
+                default:
+                    return null;
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     /** The existing {@code sent_…} String parent, built exactly as MessagesStorage:12746. */
     public static String sentParentFor(int account, TLRPC.Message message) {
         try {
@@ -915,8 +957,18 @@ public final class AliGramPreservation {
                 }
                 return;
             }
-            if (dao.getLiveRef(userId, dialogId, message.id) != null) {
-                return; // idempotency: duplicate push + getDifference replay
+            PreservedRef existing = dao.getLiveRef(userId, dialogId, message.id);
+            if (existing != null) {
+                if (!needsReVerification(account, existing)) {
+                    return; // idempotency: duplicate push + getDifference replay
+                }
+                // Dead LIVE row (FAILED / terminal / stuck / blob gone):
+                // drop it so the fresh ingest below can proceed. A dead
+                // row never holds a live blob — blobId is set only by
+                // bindCopied, which sets COPIED in the same update — and a
+                // COPIED row whose blob file vanished has its blob
+                // refcount released by dropDeadLiveRef first.
+                dropDeadLiveRef(account, existing);
             }
             PreservedRef ref = newPreservedRef(account, userId, dialogId, message.id, "LIVE", 0,
                     ident, AliGramEligibility.STATE_ENQUEUED, fromSweep ? "SWEEP" : "INGEST");
@@ -927,7 +979,7 @@ public final class AliGramPreservation {
                 // Unique-index race (same message ingested twice concurrently) → no-op.
                 return;
             }
-            File source = FileLoader.getInstance(account).getPathToMessage(message);
+            File source = resolveFastPathSource(account, ident);
             if (source != null && source.toString().length() > 0 && source.isFile() && source.length() > 0) {
                 ref.sourcePath = source.getAbsolutePath();
                 ref.sourceSize = source.length();
@@ -946,6 +998,84 @@ public final class AliGramPreservation {
         }
     }
 
+    /** Completeness-decision inputs for one LIVE row (1264). */
+    private static boolean needsReVerification(int account, PreservedRef ref) {
+        return AliGramPeriodicVerify.needsVerification(ref.state, ref.lastError, ref.attempts,
+                blobExistsForRef(account, ref), refAgeMs(ref), hasLiveLoadFor(ref));
+    }
+
+    /** Milliseconds since the row last changed state (updatedAt is seconds). */
+    private static long refAgeMs(PreservedRef ref) {
+        long updatedSec = ref == null ? 0 : ref.updatedAt;
+        return Math.max(0, System.currentTimeMillis() / 1000 - updatedSec) * 1000L;
+    }
+
+    /** True when the row's bound blob file is actually on disk. */
+    private static boolean blobExistsForRef(int account, PreservedRef ref) {
+        if (ref == null || ref.blobId == null) {
+            return false;
+        }
+        try {
+            PreservedBlobDao blobDao = AliGramData.blobDao();
+            if (blobDao == null) {
+                return false;
+            }
+            PreservedBlob blob = blobDao.getById(ref.blobId);
+            if (blob == null) {
+                return false;
+            }
+            return AliGramFileCopy.blobFileFor(account, blob.blobId, blob.ext).isFile();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** True when a FileLoader operation is in flight for the row's file. */
+    private static boolean hasLiveLoadFor(PreservedRef ref) {
+        if (ref == null || ref.expectedFileName == null) {
+            return false;
+        }
+        try {
+            return pendingLoads.containsKey(pendingKey(ref.accountId, ref.expectedFileName));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Drop a dead LIVE row so a fresh ingest can proceed (1264). The
+     * unique index on (userId, dialogId, messageId, role, revisionSeq)
+     * forbids a second LIVE row for the message, so the dead row must go
+     * first. A dead row holds no live blob — but a COPIED row whose blob
+     * file vanished still names its blob row, so its refcount is released
+     * before the delete (same release the re-point path does); the blob
+     * row itself is swept when its refcount reaches zero. Mirrors,
+     * render cache, and deferred deletes are released with the row.
+     */
+    private static void dropDeadLiveRef(int account, PreservedRef ref) {
+        try {
+            PreservedRefDao dao = AliGramData.refDao();
+            if (dao == null) {
+                return;
+            }
+            if (ref.blobId != null) {
+                try {
+                    PreservedBlobDao blobDao = AliGramData.blobDao();
+                    if (blobDao != null) {
+                        blobDao.decrementRefCount(ref.blobId);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            mirrorRemoveForRef(ref);
+            forgetResolvedFilesForRef(ref);
+            releaseDeferredDeletesForRef(account, ref.refId);
+            dao.deleteRefById(ref.refId);
+        } catch (Throwable e) {
+            FileLog.e(TAG + ": dropDeadLiveRef failed", e);
+        }
+    }
+
     // ==================================================================
     // Missed-message sweep (retry-until-success, 2026-11-21)
     // ==================================================================
@@ -960,8 +1090,9 @@ public final class AliGramPreservation {
      * <p>Bounds (deliberate, not bulk history): per dialog, the most
      * recent {@link AliGramEligibility#SWEEP_MAX_MESSAGES_PER_DIALOG}
      * messages newer than the effective activation AND newer than
-     * {@link AliGramEligibility#SWEEP_RECENT_WINDOW_SECONDS} ago, with
-     * no LIVE ref. Everything else is re-evaluated by the normal
+     * {@link AliGramEligibility#SWEEP_RECENT_WINDOW_SECONDS} ago, unless
+     * the completeness decision says the message is already
+     * preserved-complete or in flight. Everything else is re-evaluated by the normal
      * ingest gates inside {@link #maybeIngestInternal} (secret/TTL and
      * Ali's caps still block; roaming pauses). Runs on app startup
      * (end of {@link #startupReconcile}) and after an activation is
@@ -1058,9 +1189,9 @@ public final class AliGramPreservation {
                     if (!isOptedIn(account, dialogId)) {
                         continue;
                     }
-                    if (!AliGramPeriodicVerify.needsVerification(
-                            dao.getLiveRef(userId, dialogId, messageId) != null)) {
-                        continue; // already preserved — the sweep's replacement for preExistingRow
+                    PreservedRef live = dao.getLiveRef(userId, dialogId, messageId);
+                    if (live != null && !needsReVerification(account, live)) {
+                        continue; // already preserved-complete or in flight
                     }
                     TLRPC.Message message = MessagesStorage.getInstance(account).getMessage(dialogId, messageId);
                     if (message == null) {
@@ -1594,6 +1725,25 @@ public final class AliGramPreservation {
     // ==================================================================
 
     /**
+     * A source file is re-derivable when it is a complete published cache
+     * file: FileLoadOperation downloads to {@code .temp} and renames to
+     * the final name only on completion, so a final-name file's size is
+     * its true size. A {@code .temp} file is still being written — its
+     * size is a moving target, so it can never be re-derived, only
+     * re-driven later.
+     */
+    private static boolean isReDerivableSource(File source) {
+        if (source == null) {
+            return false;
+        }
+        String name = source.getName();
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        return !name.endsWith(".temp") && !name.endsWith(".temp.enc");
+    }
+
+    /**
      * Copy one ref to a verified, content-addressed blob. Runs only on
      * {@code aligramCopyQueue}. {@code completedFile} is the file from the
      * {@code fileLoaded} notification when known; otherwise the source is
@@ -1640,6 +1790,65 @@ public final class AliGramPreservation {
         String pendingName = "pending-" + job.refId + ".blob";
         AliGramFileCopy.CopyResult result = AliGramFileCopy.copyVerified(
                 source, job.accountId, pendingName, job.expectedSize, job.refId);
+        if (!result.ok && AliGramEligibility.REASON_SIZE_MISMATCH.equals(result.error)) {
+            // Copy-identity failure (Rank-1 fix, 1264): the source file is
+            // a different size variant of the same photo than the ref names
+            // (or the size table drifted). This NEVER burns the 3-attempt
+            // copy budget and NEVER dies FAILED on its own.
+            AliGramEligibility.SizeMismatchRecovery recovery =
+                    AliGramEligibility.decideSizeMismatchRecovery(isReDerivableSource(source), job.attempts);
+            if (recovery == AliGramEligibility.SizeMismatchRecovery.RE_DERIVE_AND_RETRY) {
+                // Re-derive the ref identity from the file actually found
+                // and retry the copy once in this same pass. The file is a
+                // complete published cache file (downloads land in .temp
+                // and are renamed to the final name only on completion),
+                // so its name + size ARE the true identity — and
+                // copyVerified still re-checks size + SHA on the retry, so
+                // a file that changed under us fails again instead of
+                // binding. Width/height stay at the ident variant's dims
+                // (display-only; every size variant of a photo shares the
+                // same aspect ratio).
+                mirrorRemoveForRef(job);
+                job.expectedFileName = source.getName();
+                job.expectedSize = source.length();
+                job.sourcePath = source.getAbsolutePath();
+                job.sourceSize = source.length();
+                job.sourceMtime = source.lastModified();
+                job.updatedAt = System.currentTimeMillis() / 1000;
+                dao.updateRef(job);
+                mirrorPut(job);
+                result = AliGramFileCopy.copyVerified(source, job.accountId, pendingName,
+                        job.expectedSize, job.refId);
+                if (!result.ok && AliGramEligibility.REASON_SIZE_MISMATCH.equals(result.error)) {
+                    // The file changed under us between the two attempts:
+                    // a second re-derive would chase a moving target, so
+                    // fall through to the counted handling below with the
+                    // re-derived name (no longer re-derivable this pass).
+                    recovery = AliGramEligibility.decideSizeMismatchRecovery(false, job.attempts);
+                }
+            }
+            if (!result.ok) {
+                // A surviving mismatch counts against the 24-attempt
+                // download budget — never the 3-attempt copy budget — and
+                // leaves the job ENQUEUED for a later re-drive (sweep /
+                // startup), which re-resolves the source from the live
+                // message. Only a spent 24-budget goes terminal FAILED.
+                job.attempts++;
+                job.updatedAt = System.currentTimeMillis() / 1000;
+                if (recovery == AliGramEligibility.SizeMismatchRecovery.GIVE_UP) {
+                    job.state = AliGramEligibility.STATE_FAILED;
+                    job.lastError = AliGramEligibility.REASON_SIZE_MISMATCH;
+                    dao.updateRef(job);
+                    mirrorRemoveForRef(job);
+                    releaseDeferredDeletesForRef(job.accountId, job.refId);
+                } else {
+                    job.state = AliGramEligibility.STATE_ENQUEUED;
+                    dao.updateRef(job);
+                }
+                return;
+            }
+            // The re-derived retry succeeded — fall through to the bind path below.
+        }
         if (!result.ok) {
             job.attempts++;
             job.updatedAt = System.currentTimeMillis() / 1000;
@@ -2245,7 +2454,7 @@ public final class AliGramPreservation {
             if (!eligible) {
                 return -1;
             }
-            File source = FileLoader.getInstance(account).getPathToMessage(oldMessage);
+            File source = resolveFastPathSource(account, oldIdent);
             PreservedRef pin = newPreservedRef(account, userId, dialogId, oldMessage.id, "EDIT", 0,
                     oldIdent, AliGramEligibility.STATE_PINNED, "EDIT_FREEZE");
             pin.editDate = oldMessage.edit_date;
@@ -2292,7 +2501,7 @@ public final class AliGramPreservation {
                 return -1;
             }
             long userId = ownUserId(account);
-            File source = FileLoader.getInstance(account).getPathToMessage(message);
+            File source = resolveFastPathSource(account, ident);
             PreservedRef pin = newPreservedRef(account, userId, dialogId, message.id, "EDIT", 0,
                     ident, AliGramEligibility.STATE_PINNED, "EDIT_FREEZE");
             pin.editDate = message.edit_date;
@@ -2479,7 +2688,7 @@ public final class AliGramPreservation {
                     return; // idempotent race: another path created it
                 }
             }
-            File source = FileLoader.getInstance(account).getPathToMessage(newMessage);
+            File source = resolveFastPathSource(account, newIdent);
             if (source != null && source.toString().length() > 0 && source.isFile() && source.length() > 0) {
                 live.sourcePath = source.getAbsolutePath();
                 live.sourceSize = source.length();
@@ -3147,9 +3356,10 @@ public final class AliGramPreservation {
         }
         // 4b. Retry-until-success (2026-11-21): FAILED is terminal, so
         // step 4's non-terminal loop never sees these rows. Re-drive a
-        // FAILED row whose last error was a download failure and whose
-        // 24-attempt budget is not spent — a transient failure survives
-        // restarts instead of dying after 3 attempts. FAILED for any
+        // FAILED row whose last error was a download failure OR a
+        // copy-identity SIZE_MISMATCH (1264: the Rank-1 photo trap) and
+        // whose 24-attempt budget is not spent — a transient failure
+        // survives restarts instead of dying after 3 attempts. FAILED for any
         // other reason (SOURCE_GONE, NO_SPACE, …) is untouched, and a
         // roaming startup leaves everything paused (see step 4).
         try {
@@ -3260,7 +3470,7 @@ public final class AliGramPreservation {
                 ref.expectedSize = ident.expectedSize;
                 dao.updateRef(ref);
             }
-            File source = FileLoader.getInstance(account).getPathToMessage(message);
+            File source = resolveFastPathSource(account, ident);
             if (source != null && source.toString().length() > 0 && source.isFile() && source.length() > 0) {
                 ref.sourcePath = source.getAbsolutePath();
                 ref.sourceSize = source.length();
