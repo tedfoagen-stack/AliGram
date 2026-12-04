@@ -18,9 +18,11 @@ import java.util.List;
  * is a fake {@link AliGramHiddenFolders.Scheduler}. Covers the interval
  * decision, first-run delay, sweep-on-fire, roaming pause (skip sweep but
  * still reschedule), idempotent start (no overlapping runs), stop, and
- * the media-level dedup rule (live ref ⇒ already preserved or in flight
- * ⇒ never re-queued). The real sweep's per-message skip calls the tested
- * {@link AliGramPeriodicVerify#needsVerification(boolean)} predicate.
+ * the completeness decision (in-flight / preserved-complete ⇒ skip;
+ * failed / stuck / blob-missing / terminal-but-rescuable ⇒ re-drive).
+ * The real sweep's per-message skip calls the tested
+ * {@link AliGramPeriodicVerify#needsVerification(String, String, int, boolean, long, boolean)}
+ * decision.
  */
 public class AliGramPeriodicVerifyTest {
 
@@ -217,14 +219,110 @@ public class AliGramPeriodicVerifyTest {
         assertEquals(1, scheduler.pendingCount());
     }
 
-    // --- Media-level dedup rule (the sweep calls this per message) ---
+    // --- Completeness decision (the sweep calls this per message) ---
+
+    private static final long HOUR = 60L * 60_000L;
+
+    /** Shorthand: needsVerification(state, lastError, attempts, blobExists, ageMs, hasLiveLoad). */
+    private static boolean needs(String state, String lastError, int attempts,
+                                 boolean blobExists, long ageMs, boolean hasLiveLoad) {
+        return AliGramPeriodicVerify.needsVerification(state, lastError, attempts, blobExists, ageMs, hasLiveLoad);
+    }
 
     @Test
-    public void needsVerificationOnlyWithoutLiveRef() {
+    public void stuckAgeIsTwoIntervals() {
+        assertEquals(2 * AliGramPeriodicVerify.PERIODIC_VERIFY_INTERVAL_MS,
+                AliGramPeriodicVerify.STUCK_REF_AGE_MS);
+    }
+
+    @Test
+    public void needsVerificationWithoutRef() {
         // No live ref: message is missing → verify (re-drive through ingest).
-        assertTrue(AliGramPeriodicVerify.needsVerification(false));
-        // Live ref exists: already preserved-complete OR already in flight
-        // (a LIVE ref is created at ingest, state ENQUEUED) → never re-queue.
-        assertFalse(AliGramPeriodicVerify.needsVerification(true));
+        assertTrue(needs(null, null, 0, false, 0, false));
+    }
+
+    @Test
+    public void needsVerificationInFlightSkips() {
+        // In-flight rows are never re-queued — at any age, with or without
+        // a live load — except the stuck cases below.
+        assertFalse(needs(AliGramEligibility.STATE_ENQUEUED, null, 0, false, 0, false));
+        assertFalse(needs(AliGramEligibility.STATE_ENQUEUED, null, 0, false, HOUR, false));
+        assertFalse(needs(AliGramEligibility.STATE_DOWNLOADING, null, 0, false, 0, true));
+        assertFalse(needs(AliGramEligibility.STATE_DOWNLOADING, null, 0, false, 10 * HOUR, true));
+        assertFalse(needs(AliGramEligibility.STATE_PINNED, null, 0, false, 10 * HOUR, false));
+        assertFalse(needs(AliGramEligibility.STATE_COPYING, null, 0, false, 10 * HOUR, false));
+    }
+
+    @Test
+    public void needsVerificationStuckEnqueuedIsRedriven() {
+        // An ENQUEUED job older than two intervals has no live retry left
+        // (the longest legitimate wait is the 1-hour backoff cap): stuck.
+        assertFalse(needs(AliGramEligibility.STATE_ENQUEUED, null, 0, false,
+                AliGramPeriodicVerify.STUCK_REF_AGE_MS - 1, false));
+        assertTrue(needs(AliGramEligibility.STATE_ENQUEUED, null, 0, false,
+                AliGramPeriodicVerify.STUCK_REF_AGE_MS, false));
+        assertTrue(needs(AliGramEligibility.STATE_ENQUEUED, null, 0, false, 10 * HOUR, false));
+    }
+
+    @Test
+    public void needsVerificationStuckDownloadingNeedsNoLiveLoad() {
+        // DOWNLOADING with a live load is never stuck by age — a slow
+        // legitimate download must not be cancelled by the sweep.
+        assertFalse(needs(AliGramEligibility.STATE_DOWNLOADING, null, 0, false, 10 * HOUR, true));
+        // DOWNLOADING with NO live load and old: nothing in-session will
+        // ever move it (the watchdog returns early with nothing to probe,
+        // the retry only handles ENQUEUED) — stuck.
+        assertFalse(needs(AliGramEligibility.STATE_DOWNLOADING, null, 0, false, HOUR, false));
+        assertTrue(needs(AliGramEligibility.STATE_DOWNLOADING, null, 0, false,
+                AliGramPeriodicVerify.STUCK_REF_AGE_MS, false));
+        assertTrue(needs(AliGramEligibility.STATE_DOWNLOADING, null, 0, false, 10 * HOUR, false));
+    }
+
+    @Test
+    public void needsVerificationCopiedDependsOnBlob() {
+        // COPIED with the blob on disk: preserved-complete → skip.
+        assertFalse(needs(AliGramEligibility.STATE_COPIED, null, 0, true, 0, false));
+        assertFalse(needs(AliGramEligibility.STATE_COPIED, null, 0, true, 10 * HOUR, false));
+        // COPIED with the blob gone: the preservation is an illusion —
+        // re-drive it.
+        assertTrue(needs(AliGramEligibility.STATE_COPIED, null, 0, false, 0, false));
+        assertTrue(needs(AliGramEligibility.STATE_COPIED, null, 0, false, 10 * HOUR, false));
+    }
+
+    @Test
+    public void needsVerificationFailedDependsOnReasonAndBudget() {
+        // FAILED + SIZE_MISMATCH (the Rank-1 photo trap) with budget left:
+        // the sweep must include the message — this is the rescue.
+        assertTrue(needs(AliGramEligibility.STATE_FAILED,
+                AliGramEligibility.REASON_SIZE_MISMATCH, 3, false, 0, false));
+        assertTrue(needs(AliGramEligibility.STATE_FAILED,
+                AliGramEligibility.REASON_SIZE_MISMATCH, 0, false, 0, false));
+        // FAILED + DOWNLOAD_FAILED with budget left: same rescue.
+        assertTrue(needs(AliGramEligibility.STATE_FAILED,
+                AliGramEligibility.REASON_DOWNLOAD_FAILED, 23, false, 0, false));
+        // Budget spent → stays dead.
+        assertFalse(needs(AliGramEligibility.STATE_FAILED,
+                AliGramEligibility.REASON_SIZE_MISMATCH, 24, false, 0, false));
+        assertFalse(needs(AliGramEligibility.STATE_FAILED,
+                AliGramEligibility.REASON_DOWNLOAD_FAILED, 24, false, 0, false));
+        // Other terminal reasons are never revived by the sweep.
+        assertFalse(needs(AliGramEligibility.STATE_FAILED,
+                AliGramEligibility.REASON_NO_SPACE, 1, false, 0, false));
+        assertFalse(needs(AliGramEligibility.STATE_FAILED,
+                AliGramEligibility.REASON_SOURCE_GONE, 1, false, 0, false));
+        assertFalse(needs(AliGramEligibility.STATE_FAILED, null, 1, false, 0, false));
+    }
+
+    @Test
+    public void needsVerificationTerminalButRescuableStates() {
+        // UNAVAILABLE (LIVE: blob gone), GATE_OFF (gates back on),
+        // CANCELLED / SWEPT (never assigned; hold no blob): none of these
+        // may hide the message from the sweep.
+        assertTrue(needs(AliGramEligibility.STATE_UNAVAILABLE, null, 0, false, 0, false));
+        assertTrue(needs(AliGramEligibility.STATE_GATE_OFF, null, 0, false, 0, false));
+        assertTrue(needs(AliGramEligibility.STATE_CANCELLED, null, 0, false, 0, false));
+        assertTrue(needs(AliGramEligibility.STATE_SWEPT, null, 0, false, 0, false));
+        // Unknown state: fail open toward preservation.
+        assertTrue(needs("BOGUS", null, 0, false, 0, false));
     }
 }
